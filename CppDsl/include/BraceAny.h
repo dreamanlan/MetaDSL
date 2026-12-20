@@ -27,7 +27,7 @@ namespace Brace
         {
             other.m_Content = nullptr;
         }
-        virtual ~Any()
+        ~Any()
         {
             reset();
         }

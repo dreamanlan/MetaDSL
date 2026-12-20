@@ -702,7 +702,7 @@ namespace BraceScriptInterpreter
     public:
         StructObj() :m_pObjectInfo(nullptr), m_pMemory(nullptr), m_pObjFields(nullptr), m_pStrFields(nullptr)
         {}
-        virtual ~StructObj()
+        ~StructObj()
         {
             if (nullptr != m_pMemory) {
                 delete[] m_pMemory;
