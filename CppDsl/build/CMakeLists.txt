@@ -23,13 +23,10 @@ message(${CMAKE_CURRENT_SOURCE_DIR})
 
 project(CppDsl)
 
-# Look for iconv on non-Windows platforms. On glibc-based systems iconv is
-# built into libc and Iconv_LIBRARIES may be empty, which is fine. On macOS,
-# iOS and some BSD/musl systems a separate libiconv is required. On Windows
-# we do not need iconv because Win32 MultiByteToWideChar is used instead.
-# Android NDK exposes iconv only when ANDROID_PLATFORM >= android-28, so we
-# skip the lookup there; EncodingConversion.cpp falls back to a UTF-8 path.
-if (NOT (WIN32 AND NOT CYGWIN) AND NOT ANDROID)
+# macOS links iconv by name from the active SDK below. On glibc-based systems
+# iconv is built into libc, while iOS and some BSD/musl systems need a separate library.
+# Windows uses MultiByteToWideChar instead, and Android uses a UTF-8 fallback.
+if (NOT (WIN32 AND NOT CYGWIN) AND NOT ANDROID AND NOT (APPLE AND NOT IOS))
     find_package(Iconv)
 endif ()
 
@@ -140,7 +137,6 @@ if (APPLE)
         add_library(CppDsl STATIC
             ${CLIB_SRC}
         )
-		set_xcode_property (CppDsl IPHONEOS_DEPLOYMENT_TARGET "7.0" "all")
     else ()
         #set(CMAKE_OSX_ARCHITECTURES "$(ARCHS_STANDARD)")
         #set(CMAKE_OSX_ARCHITECTURES "x86_64")
@@ -191,11 +187,9 @@ if ( WIN32 AND NOT CYGWIN )
 elseif (APPLE AND NOT IOS)
     target_link_libraries(CppDsl
         m
-        ${THIRDPART_LIB} 
+        ${THIRDPART_LIB}
+        iconv
     )
-    if (Iconv_FOUND)
-        target_link_libraries(CppDsl ${Iconv_LIBRARIES})
-    endif ()
 else ()
     target_link_libraries(CppDsl
         m
