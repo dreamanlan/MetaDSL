@@ -3080,9 +3080,9 @@ namespace Brace
                                 newCall->GetName().SetLine(callData.GetLine());
                                 return Load(*newCall, resultInfo);
                             }
-                            else if (innerParamClass == DslData::FunctionData::PAIR_TYPE_PARENTHESES && !innerCall->HaveId()) {
+                            else if (innerParamClass == DslData::FunctionData::PARAM_CLASS_PARENTHESES && !innerCall->HaveId()) {
                                 //(a,b,c) = val;
-                                auto* p = CreateApi("tupleset");
+                                auto* p = CreateApi("tuple_set");
                                 p->Load(data, resultInfo, executor);
                                 return executor;
                             }
