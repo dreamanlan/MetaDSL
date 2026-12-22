@@ -10,12 +10,18 @@ calc.h
 #include "BaseType.h"
 #include "Delegation.h"
 #include "DslCommon.h"
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <new>
 #include <string>
-#include <vector>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 class SlkToken;
 class ActionForSourceCodeScript;
@@ -27,12 +33,11 @@ namespace DslParser
         template<typename SrcT>
         static DestT From(const SrcT& v)
         {
-            union
-            {
-                SrcT m_Src;
-                DestT m_Dest;
-            } tmp{.m_Src = v};
-            return tmp.m_Dest;
+            static_assert(sizeof(DestT) == sizeof(SrcT));
+            static_assert(std::is_trivially_copyable_v<SrcT> && std::is_trivially_copyable_v<DestT>);
+            DestT result;
+            std::memcpy(&result, &v, sizeof(result));
+            return result;
         }
     };
 
@@ -1177,164 +1182,109 @@ namespace DslParser
     >
     class DslStringAndObjectBufferT final : public IDslStringAndObjectBuffer
     {
-        struct alignas(4) FreeLinkInfo
-        {
-            int m_PtrPoolIndex;
-            int m_NextFreeLink;
-        };
-        using SyntaxComponentPtr = ISyntaxComponent*;
+        static_assert(StringAndObjectBufferSize > 0 && SyntaxComponentAndPtrArrayPoolSize > 0 &&
+            PtrArrayPoolFreeLinkHeaderSize > 0);
+        static_assert(sizeof(int) <= sizeof(void*));
     public:
         virtual DslOptions& GetOptions() override { return m_Options; }
         virtual const DslOptions& GetOptions()const override { return m_Options; }
     public:
         virtual char* AllocString(int len) override
         {
-            if (len + 1 >= GetUnusedStringLength()) {
-                return 0;
-            }
-            char* p = m_pUnusedStringPtr;
-            if (0 != p) {
-                m_pUnusedStringPtr[len] = 0;
-                m_pUnusedStringPtr += len + 1;
-            }
+            if (len < 0 || len >= GetUnusedStringLength() - 1)
+                return nullptr;
+            auto* p = m_pUnusedStringPtr;
+            p[len] = '\0';
+            m_pUnusedStringPtr += len + 1;
             return p;
         }
         virtual char* AllocString(const char* src) override
         {
-            if (0 == src)
-                return 0;
-            int len = (int)strlen(src);
-            char* p = AllocString(len);
-            if (0 != p) {
-                strcpy_s(p, len + 1, src);
-            }
+            if (!src)
+                return nullptr;
+            const auto len = std::strlen(src);
+            const int available = GetUnusedStringLength();
+            if (available <= 1 || len >= static_cast<std::size_t>(available - 1))
+                return nullptr;
+            auto* p = m_pUnusedStringPtr;
+            std::memmove(p, src, len + 1);
+            m_pUnusedStringPtr += len + 1;
             return p;
         }
         virtual char* GetStringBuffer()const override { return m_pStringBuffer; }
         virtual char*& GetUnusedStringPtrRef() override { return m_pUnusedStringPtr; }
         virtual int GetUnusedStringLength()const override
         {
-            MyAssert(m_pUnusedStringRef);
-            MyAssert(m_pUnusedObjectPtr);
             return static_cast<int>(m_pUnusedObjectPtr - m_pUnusedStringPtr);
         }
     public:
         virtual SyntaxComponentCommentsInfo* NewSyntaxComponentCommentsInfo() override
         {
-            size_t size = sizeof(SyntaxComponentCommentsInfo);
-            void* pMemory = AllocateAlignedMemory(size, alignof(SyntaxComponentCommentsInfo));
-            if (!pMemory)
-                return nullptr;
-            SyntaxComponentCommentsInfo* p = new(pMemory) SyntaxComponentCommentsInfo();
-            ++m_SyntaxComponentCommentsInfoNum;
+            auto* p = ConstructObject<SyntaxComponentCommentsInfo>();
+            if (p)
+                ++m_SyntaxComponentCommentsInfoNum;
             return p;
         }
         virtual FunctionCommentsInfo* NewFunctionCommentsInfo() override
         {
-            size_t size = sizeof(FunctionCommentsInfo);
-            void* pMemory = AllocateAlignedMemory(size, alignof(FunctionCommentsInfo));
-            if (!pMemory)
-                return nullptr;
-            FunctionCommentsInfo* p = new(pMemory) FunctionCommentsInfo();
-            ++m_FunctionCommentsInfoNum;
+            auto* p = ConstructObject<FunctionCommentsInfo>();
+            if (p)
+                ++m_FunctionCommentsInfoNum;
             return p;
         }
     public:
         virtual ValueData* AddNewValueComponent() override
         {
-            size_t size = sizeof(ValueData);
-            void* pMemory = AllocateAlignedMemory(size, alignof(ValueData));
-            if (!pMemory)
-                return nullptr;
-            ValueData* p = new(pMemory) ValueData();
-            AddSyntaxComponent(p);
-            return p;
+            return ConstructSyntaxComponent<ValueData>();
         }
         virtual FunctionData* AddNewFunctionComponent() override
         {
-            size_t size = sizeof(FunctionData);
-            void* pMemory = AllocateAlignedMemory(size, alignof(FunctionData));
-            if (!pMemory)
-                return nullptr;
-            FunctionData* p = new(pMemory) FunctionData(*this);
-            AddSyntaxComponent(p);
-            return p;
+            return ConstructSyntaxComponent<FunctionData>(*this);
         }
         virtual StatementData* AddNewStatementComponent() override
         {
-            size_t size = sizeof(StatementData);
-            void* pMemory = AllocateAlignedMemory(size, alignof(StatementData));
-            if (!pMemory)
-                return nullptr;
-            StatementData* p = new(pMemory) StatementData(*this);
-            AddSyntaxComponent(p);
-            return p;
+            return ConstructSyntaxComponent<StatementData>(*this);
         }
-        virtual int GetUnusedObjectLength()const override
-        {
-            MyAssert(m_pUnusedStringPtr);
-            MyAssert(m_pUnusedObjectPtr);
-            return static_cast<int>(m_pUnusedObjectPtr - m_pUnusedStringPtr);
-        }
+        virtual int GetUnusedObjectLength()const override { return GetUnusedStringLength(); }
     public:
         virtual void** NewPtrArray(int size) override
         {
-            if (size<0 || size>PtrArrayPoolFreeLinkHeaderSize)
-                return 0;
-            int ix = m_PtrFreeLinkHeader[size];
-            if (ix > 0) {
-                //If there is any in the free linked list, use the data of the free linked list.
-                //The free linked list head points to the last element of the linked list. The
-                //original linked list head is removed from the linked list and placed in the
-                //free linked list of the free linked list block.
-                auto& link = *(m_pPtrFreeLink - ix);
-                m_PtrFreeLinkHeader[size] = link.m_NextFreeLink;
-                if (m_FreedFreeLinkHeader > 0) {
-                    link.m_NextFreeLink = m_FreedFreeLinkHeader;
-                }
-                else {
-                    link.m_NextFreeLink = 0;
-                }
-                m_FreedFreeLinkHeader = ix;
+            if (size <= 0 || size > PtrArrayPoolFreeLinkHeaderSize)
+                return nullptr;
+            auto& head = m_PtrFreeLinkHeader[size - 1];
+            void** ptr;
+            if (head > 0) {
+                ptr = m_SyntaxComponentPool.data() + (head - 1);
+                std::memcpy(&head, ptr, sizeof(head));
             }
-            if (m_SyntaxComponentNum + size > SyntaxComponentAndPtrArrayPoolSize)
-                return 0;
-            int start = m_SyntaxComponentNum;
-            m_SyntaxComponentNum += size;
-            return reinterpret_cast<void**>(&(m_SyntaxComponentPool[start]));
+            else {
+                if (size > SyntaxComponentAndPtrArrayPoolSize - m_SyntaxComponentNum)
+                    return nullptr;
+                ptr = m_SyntaxComponentPool.data() + m_SyntaxComponentNum;
+                m_SyntaxComponentNum += size;
+            }
+            std::fill_n(ptr, size, nullptr);
+            return ptr;
         }
         virtual void DeletePtrArray(void** ptr, int size) override
         {
-            if (size<0 || size>PtrArrayPoolFreeLinkHeaderSize)
+            if (!ptr || size <= 0 || size > PtrArrayPoolFreeLinkHeaderSize)
                 return;
-            //Allocate a new free list block to describe the recycled array and
-            //add it to the free list
-            int newFreeHeader = 0;
-            FreeLinkInfo* p = 0;
-            if (m_FreedFreeLinkHeader > 0) {
-                newFreeHeader = m_FreedFreeLinkHeader;
-                p = m_pPtrFreeLink - m_FreedFreeLinkHeader;
-                m_FreedFreeLinkHeader = p->m_NextFreeLink;
-            }
-            else if (m_FreeLinkNum < static_cast<int>((SyntaxComponentAndPtrArrayPoolSize - m_SyntaxComponentNum)*sizeof(SyntaxComponentPtr)/sizeof(FreeLinkInfo))) {
-                ++m_FreeLinkNum;
-                newFreeHeader = m_FreeLinkNum;
-                p = m_pPtrFreeLink - m_FreeLinkNum;
-            }
-            else {
-                //This block is wasted, and the size of the free list parameters needs to be adjusted.
-            }
-            if (p) {
-                p->m_PtrPoolIndex = static_cast<int>(ptr - reinterpret_cast<void**>(m_SyntaxComponentPool));
-                int ix = m_PtrFreeLinkHeader[size];
-                if (ix >= 0) {
-                    p->m_NextFreeLink = ix;
-                }
-                else {
-                    p->m_NextFreeLink = 0;
-                }
-                m_PtrFreeLinkHeader[size] = newFreeHeader;
-            }
+            const auto base = reinterpret_cast<std::uintptr_t>(m_SyntaxComponentPool.data());
+            const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+            if (address < base)
+                return;
+            const auto offset = address - base;
+            if (offset % sizeof(void*) != 0)
+                return;
+            const auto index = offset / sizeof(void*);
+            const auto used = static_cast<std::size_t>(m_SyntaxComponentNum);
+            if (index >= used || static_cast<std::size_t>(size) > used - index)
+                return;
+            auto& head = m_PtrFreeLinkHeader[size - 1];
+            // A released block stores the next one-based index in its first slot.
+            std::memcpy(ptr, &head, sizeof(head));
+            head = static_cast<int>(index) + 1;
         }
     public:
         virtual void ZeroErrorInfoBuffer() override
@@ -1392,56 +1342,47 @@ namespace DslParser
             m_pNullFunction(&m_NullFunction),
             m_pNullValueOrFunction(&m_NullFunction)
         {
-            memset(m_StringBuffer, 0, sizeof(m_StringBuffer));
-            memset(m_SyntaxComponentPool, 0, sizeof(m_SyntaxComponentPool));
-            m_pPtrFreeLink = reinterpret_cast<FreeLinkInfo*>(m_SyntaxComponentPool + SyntaxComponentAndPtrArrayPoolSize);
-            m_FreeLinkNum = 0;
-            memset(m_PtrFreeLinkHeader, 0, sizeof(m_PtrFreeLinkHeader));
-            m_FreedFreeLinkHeader = 0;
-            memset(m_ErrorInfo, 0, sizeof(m_ErrorInfo));
         }
         virtual void Reset() override
         {
+            // The sentinels outlive the arena and must release their old arrays before reset.
+            m_NullFunction.~FunctionData();
+            m_NullSyntax.~StatementData();
             m_SyntaxComponentNum = 0;
             m_SyntaxComponentCommentsInfoNum = 0;
             m_FunctionCommentsInfoNum = 0;
-            m_pStringBuffer = m_StringBuffer;
-            m_pUnusedStringPtr = m_StringBuffer;
-            m_pUnusedObjectPtr = m_StringBuffer + StringAndObjectBufferSize;
+            m_pUnusedStringPtr = m_pStringBuffer;
+            m_pUnusedObjectPtr = m_pStringBuffer + StringAndObjectBufferSize;
+            m_PtrFreeLinkHeader.fill(0);
+            ::new (static_cast<void*>(&m_NullSyntax)) StatementData(*this);
+            ::new (static_cast<void*>(&m_NullFunction)) FunctionData(*this);
             m_pNullFunction = &m_NullFunction;
-
-            memset(m_SyntaxComponentPool, 0, sizeof(SyntaxComponentPtr) * SyntaxComponentAndPtrArrayPoolSize);
-            m_pPtrFreeLink = reinterpret_cast<FreeLinkInfo*>(m_SyntaxComponentPool + SyntaxComponentAndPtrArrayPoolSize);
-            m_FreeLinkNum = 0;
-            memset(m_PtrFreeLinkHeader, 0, sizeof(unsigned int) * PtrArrayPoolFreeLinkHeaderSize);
-            m_FreedFreeLinkHeader = 0;
+            m_pNullValueOrFunction = &m_NullFunction;
         }
     private:
-        // Alignment helper function to ensure proper memory alignment for objects
-        void* AllocateAlignedMemory(size_t size, size_t alignment = alignof(std::max_align_t))
+        template<class T, class... Args>
+        T* ConstructObject(Args&&... args)
         {
-            // Calculate required space including alignment padding
-            size_t requiredSpace = size + alignment - 1;
-            if (GetUnusedObjectLength() < static_cast<int>(requiredSpace))
+            const int available = GetUnusedObjectLength();
+            if (available < 0 || static_cast<std::size_t>(available) < sizeof(T))
                 return nullptr;
-            
-            // Calculate aligned address
-            char* originalPtr = m_pUnusedObjectPtr - requiredSpace;
-            char* alignedPtr = reinterpret_cast<char*>(
-                (reinterpret_cast<uintptr_t>(originalPtr + alignment - 1) & ~(alignment - 1))
-            );
-            
-            // Update pointer and return aligned address
-            m_pUnusedObjectPtr = alignedPtr;
-            return alignedPtr;
+            auto* last = m_pUnusedObjectPtr - sizeof(T);
+            const auto padding = reinterpret_cast<std::uintptr_t>(last) % alignof(T);
+            if (padding > static_cast<std::size_t>(available) - sizeof(T))
+                return nullptr;
+            void* storage = last - padding;
+            // Reserve the object before its constructor allocates any comment data.
+            m_pUnusedObjectPtr = static_cast<char*>(storage);
+            return ::new (storage) T(std::forward<Args>(args)...);
         }
-        
-        void AddSyntaxComponent(ISyntaxComponent* p)
+
+        template<class T, class... Args>
+        T* ConstructSyntaxComponent(Args&&... args)
         {
-            if (m_SyntaxComponentNum >= SyntaxComponentAndPtrArrayPoolSize)
-                return;
-            m_SyntaxComponentPool[m_SyntaxComponentNum] = p;
-            ++m_SyntaxComponentNum;
+            auto* p = ConstructObject<T>(std::forward<Args>(args)...);
+            if (p && m_SyntaxComponentNum < SyntaxComponentAndPtrArrayPoolSize)
+                m_SyntaxComponentPool[m_SyntaxComponentNum++] = static_cast<ISyntaxComponent*>(p);
+            return p;
         }
     private:
         DslStringAndObjectBufferT(const DslStringAndObjectBufferT&) = delete;
@@ -1451,9 +1392,8 @@ namespace DslParser
     private:
         DslOptions m_Options;
     private:
-        //Strings and objects share a buffer. Strings grow in the forward direction and objects
-        //in the reverse direction.
-        char m_StringBuffer[StringAndObjectBufferSize];
+        // Strings grow from the front of the arena and objects grow from the back.
+        char m_StringBuffer[StringAndObjectBufferSize]{};
         char* m_pStringBuffer;
         char* m_pUnusedStringPtr;
         char* m_pUnusedObjectPtr;
@@ -1461,26 +1401,14 @@ namespace DslParser
         int m_SyntaxComponentCommentsInfoNum;
         int m_FunctionCommentsInfoNum;
     private:
-        //The syntax component pointer, pointer array and free block share a buffer. The syntax
-        //component pointer and pointer array grow in the forward direction, and the free block
-        //grows in the opposite direction. The data here is usually word-aligned, so it is not
-        //considered to be shared with string and object buffers.
-        SyntaxComponentPtr m_SyntaxComponentPool[SyntaxComponentAndPtrArrayPoolSize];//Array of syntax component pointers,
-            //the total number is equivalent to the number of all syntax components in a dsl file Pointer array buffer,
-            //mainly used to allocate syntax component pointer array, PtrPoolSize is equivalent to the number of all
-            //syntax components in a dsl file
-        FreeLinkInfo* m_pPtrFreeLink;//The lower 32 bits correspond to the index of m_PtrPool, and the upper 32 bits are
-            //the index of the next free block. The number of free blocks. For DSL file parsing, this value should
-            //theoretically be very low, approximately equivalent to (the number of times the syntax array is expanded
-            //- the number of times the new syntax reuses the array)
-        int m_FreeLinkNum;
+        std::array<void*, SyntaxComponentAndPtrArrayPoolSize> m_SyntaxComponentPool;
+        // Keep the existing offsets for consumers of the distributed template.
+        void* m_pPtrFreeLink = nullptr;
+        int m_FreeLinkNum = 0;
+        std::array<int, PtrArrayPoolFreeLinkHeaderSize> m_PtrFreeLinkHeader{};
+        int m_FreedFreeLinkHeader = 0;
     private:
-        int m_PtrFreeLinkHeader[PtrArrayPoolFreeLinkHeaderSize];//The position of the free linked list head of each size
-            //indexed by the array size. The size of this array is the maximum value of each syntax component array allowed.
-            //The number of statement functions, number of parameters, number of single file DSL, etc. are limited by this.
-        int m_FreedFreeLinkHeader;//The head of the free free block list
-    private:
-        char m_ErrorInfo[MaxErrorInfoNum][SingleErrorInfoCapacity];
+        char m_ErrorInfo[MaxErrorInfoNum][SingleErrorInfoCapacity]{};
     private:
         StatementData m_NullSyntax;
         FunctionData m_NullFunction;

@@ -7,6 +7,9 @@ Dsl.cpp
 #include "DslUtility.h"
 #include "SourceCodeScript.h"
 #include "tsnprintf.h"
+#include <algorithm>
+#include <memory>
+#include <utility>
 
 #if defined(__LINUX__)
 #include <ctype.h>
@@ -17,6 +20,72 @@ Dsl.cpp
 
 namespace DslParser
 {
+    namespace
+    {
+        template<class T>
+        struct PtrArrayDeleter
+        {
+            IDslStringAndObjectBuffer& buffer;
+            int capacity;
+
+            void operator()(T** ptr) const
+            {
+                buffer.DeletePtrArray(static_cast<void**>(static_cast<void*>(ptr)), capacity);
+            }
+        };
+
+        template<class T>
+        void ReleasePtrArray(IDslStringAndObjectBuffer& buffer, T**& ptr, int& capacity)
+        {
+            if (ptr) {
+                PtrArrayDeleter<T>{buffer, capacity}(std::exchange(ptr, nullptr));
+            }
+            capacity = 0;
+        }
+
+        template<class T>
+        bool ReplacePtrArray(IDslStringAndObjectBuffer& buffer, T**& ptr, int& capacity,
+            T* const* source, int count, int newCapacity)
+        {
+            if (newCapacity <= 0 || count < 0 || count > newCapacity || (count > 0 && !source))
+                return false;
+            std::unique_ptr<T*[], PtrArrayDeleter<T>> replacement(
+                static_cast<T**>(static_cast<void*>(buffer.NewPtrArray(newCapacity))), {buffer, newCapacity});
+            if (!replacement)
+                return false;
+            if (count > 0)
+                std::copy_n(source, count, replacement.get());
+            std::fill_n(replacement.get() + count, newCapacity - count, nullptr);
+            ReleasePtrArray(buffer, ptr, capacity);
+            ptr = replacement.release();
+            capacity = newCapacity;
+            return true;
+        }
+
+        template<class T>
+        void PreparePtrArray(IDslStringAndObjectBuffer& buffer, T**& ptr, int count, int& capacity,
+            int initialCapacity, int maxDelta, int maxCapacity)
+        {
+            if (count < capacity || capacity >= maxCapacity)
+                return;
+            const int delta = capacity == 0 ? initialCapacity : std::min(capacity, maxDelta);
+            if (delta <= maxCapacity - capacity)
+                ReplacePtrArray(buffer, ptr, capacity, ptr, count, capacity + delta);
+        }
+
+        void CopyCommentArray(IDslStringAndObjectBuffer& buffer, const char**& dest, int& destCount,
+            int& destCapacity, const char* const* source, int sourceCount, int sourceCapacity)
+        {
+            if (sourceCapacity == 0) {
+                ReleasePtrArray(buffer, dest, destCapacity);
+                destCount = 0;
+            }
+            else if (ReplacePtrArray(buffer, dest, destCapacity, source, sourceCount, sourceCapacity)) {
+                destCount = sourceCount;
+            }
+        }
+    }
+
     ISyntaxComponent::ISyntaxComponent(int syntaxType) :m_SyntaxType(syntaxType), m_Separator(IDslSyntaxCommon::SEPARATOR_NOTHING)
     {
     }
@@ -26,83 +95,43 @@ namespace DslParser
     void ISyntaxComponent::CopyFrom(const ISyntaxComponent& other)
     {
         m_Separator = other.m_Separator;
-        auto pBuffer = GetBuffer();
-        if (0 != pBuffer && 0 != GetCommentsInfo() && 0 != other.GetCommentsInfo()) {
-            GetCommentsInfo()->m_FirstCommentNum = other.GetCommentsInfo()->m_FirstCommentNum;
-            GetCommentsInfo()->m_FirstCommentSpace = other.GetCommentsInfo()->m_FirstCommentSpace;
-            if (GetCommentsInfo()->m_FirstCommentSpace > 0) {
-                GetCommentsInfo()->m_FirstComments = (const char**)(pBuffer->NewPtrArray(GetCommentsInfo()->m_FirstCommentSpace));
-                memcpy(GetCommentsInfo()->m_FirstComments, other.GetCommentsInfo()->m_FirstComments, GetCommentsInfo()->m_FirstCommentNum * sizeof(const char*));
-            }
-            else {
-                GetCommentsInfo()->m_FirstComments = 0;
-            }
-            GetCommentsInfo()->m_LastCommentNum = other.GetCommentsInfo()->m_LastCommentNum;
-            GetCommentsInfo()->m_LastCommentSpace = other.GetCommentsInfo()->m_LastCommentSpace;
-            if (GetCommentsInfo()->m_LastCommentSpace > 0) {
-                GetCommentsInfo()->m_LastComments = (const char**)(pBuffer->NewPtrArray(GetCommentsInfo()->m_LastCommentSpace));
-                memcpy(GetCommentsInfo()->m_LastComments, other.GetCommentsInfo()->m_LastComments, GetCommentsInfo()->m_LastCommentNum * sizeof(const char*));
-            }
-            else {
-                GetCommentsInfo()->m_LastComments = 0;
-            }
+        auto* buffer = GetBuffer();
+        auto* dest = GetCommentsInfo();
+        const auto* source = other.GetCommentsInfo();
+        if (buffer && dest && source && dest != source) {
+            CopyCommentArray(*buffer, dest->m_FirstComments, dest->m_FirstCommentNum, dest->m_FirstCommentSpace,
+                source->m_FirstComments, source->m_FirstCommentNum, source->m_FirstCommentSpace);
+            CopyCommentArray(*buffer, dest->m_LastComments, dest->m_LastCommentNum, dest->m_LastCommentSpace,
+                source->m_LastComments, source->m_LastCommentNum, source->m_LastCommentSpace);
         }
     }
     void ISyntaxComponent::PrepareFirstComments()
     {
-        auto pBuffer = GetBuffer();
-        if (0 != pBuffer && 0 != GetCommentsInfo()) {
-            if (GetCommentsInfo()->m_FirstCommentNum >= GetCommentsInfo()->m_FirstCommentSpace) {
-                int newSpace = GetCommentsInfo()->m_FirstCommentSpace + DELTA_COMMENT;
-                const char** pNew = (const char**)(pBuffer->NewPtrArray(newSpace));
-                if (pNew) {
-                    if (nullptr != GetCommentsInfo()->m_FirstComments) {
-                        memcpy(pNew, GetCommentsInfo()->m_FirstComments, GetCommentsInfo()->m_FirstCommentNum * sizeof(const char*));
-                        memset(pNew + GetCommentsInfo()->m_FirstCommentNum, 0, DELTA_COMMENT * sizeof(const char*));
-                        pBuffer->DeletePtrArray((void**)GetCommentsInfo()->m_FirstComments, GetCommentsInfo()->m_FirstCommentSpace);
-                    }
-                    GetCommentsInfo()->m_FirstComments = pNew;
-                    GetCommentsInfo()->m_FirstCommentSpace = newSpace;
-                }
-            }
+        auto* buffer = GetBuffer();
+        auto* comments = GetCommentsInfo();
+        if (buffer && comments && comments->m_FirstCommentNum >= comments->m_FirstCommentSpace) {
+            ReplacePtrArray(*buffer, comments->m_FirstComments, comments->m_FirstCommentSpace,
+                comments->m_FirstComments, comments->m_FirstCommentNum, comments->m_FirstCommentSpace + DELTA_COMMENT);
         }
     }
     void ISyntaxComponent::ReleaseFirstComments(IDslStringAndObjectBuffer* pBuffer, SyntaxComponentCommentsInfo* pCommentsInfo)
     {
-        if (0 != pBuffer && 0 != pCommentsInfo) {
-            if (nullptr != pCommentsInfo->m_FirstComments) {
-                pBuffer->DeletePtrArray((void**)pCommentsInfo->m_FirstComments, pCommentsInfo->m_FirstCommentSpace);
-                pCommentsInfo->m_FirstComments = nullptr;
-            }
-        }
+        if (pBuffer && pCommentsInfo)
+            ReleasePtrArray(*pBuffer, pCommentsInfo->m_FirstComments, pCommentsInfo->m_FirstCommentSpace);
     }
     void ISyntaxComponent::PrepareLastComments()
     {
-        auto pBuffer = GetBuffer();
-        if (0 != pBuffer && 0 != GetCommentsInfo()) {
-            if (GetCommentsInfo()->m_LastCommentNum >= GetCommentsInfo()->m_LastCommentSpace) {
-                int newSpace = GetCommentsInfo()->m_LastCommentSpace + DELTA_COMMENT;
-                const char** pNew = (const char**)(pBuffer->NewPtrArray(newSpace));
-                if (pNew) {
-                    if (nullptr != GetCommentsInfo()->m_LastComments) {
-                        memcpy(pNew, GetCommentsInfo()->m_LastComments, GetCommentsInfo()->m_LastCommentNum * sizeof(const char*));
-                        memset(pNew + GetCommentsInfo()->m_LastCommentNum, 0, DELTA_COMMENT * sizeof(const char*));
-                        pBuffer->DeletePtrArray((void**)GetCommentsInfo()->m_LastComments, GetCommentsInfo()->m_LastCommentSpace);
-                    }
-                    GetCommentsInfo()->m_LastComments = pNew;
-                    GetCommentsInfo()->m_LastCommentSpace = newSpace;
-                }
-            }
+        auto* buffer = GetBuffer();
+        auto* comments = GetCommentsInfo();
+        if (buffer && comments && comments->m_LastCommentNum >= comments->m_LastCommentSpace) {
+            ReplacePtrArray(*buffer, comments->m_LastComments, comments->m_LastCommentSpace,
+                comments->m_LastComments, comments->m_LastCommentNum, comments->m_LastCommentSpace + DELTA_COMMENT);
         }
     }
     void ISyntaxComponent::ReleaseLastComments(IDslStringAndObjectBuffer* pBuffer, SyntaxComponentCommentsInfo* pCommentsInfo)
     {
-        if (0 != pBuffer && 0 != pCommentsInfo) {
-            if (nullptr != pCommentsInfo->m_LastComments) {
-                pBuffer->DeletePtrArray((void**)pCommentsInfo->m_LastComments, pCommentsInfo->m_LastCommentSpace);
-                pCommentsInfo->m_LastComments = nullptr;
-            }
-        }
+        if (pBuffer && pCommentsInfo)
+            ReleasePtrArray(*pBuffer, pCommentsInfo->m_LastComments, pCommentsInfo->m_LastCommentSpace);
     }
     //------------------------------------------------------------------------------------------------------
     int ValueData::IsValid()const
@@ -158,7 +187,7 @@ namespace DslParser
         return (0 != m_StringVal && m_StringVal[0] ? TRUE : FALSE) | (m_Type != VALUE_TYPE_IDENTIFIER ? TRUE : FALSE);
     }
     //------------------------------------------------------------------------------------------------------
-    static inline int CalcCapacity(int need, [[maybe_unused]] int init, int max_delta)
+    static int CalcCapacity(int need, int max_delta)
     {
         if (need <= 0) {
             return 0;
@@ -236,89 +265,38 @@ namespace DslParser
 
     void FunctionData::InitParamsCapacity(int c)
     {
-        if (nullptr == m_Params && TRUE == HaveParamOrStatement()) {
-            if (HaveStatement()) {
-                c = CalcCapacity(c, INIT_FUNCTION_PARAM, MAX_DELTA_FUNCTION_STATEMENT);
-            }
-            else {
-                c = CalcCapacity(c, INIT_FUNCTION_PARAM, MAX_DELTA_FUNCTION_PARAM);
-            }
-            if (c > 0) {
-                m_Params = (SyntaxComponentPtr*)(m_Buffer.NewPtrArray(c));
-                if (m_Params) {
-                    m_ParamSpace = c;
-                }
-            }
+        if (!m_Params && HaveParamOrStatement()) {
+            const int maxDelta = HaveStatement() ? MAX_DELTA_FUNCTION_STATEMENT : MAX_DELTA_FUNCTION_PARAM;
+            ReplacePtrArray(m_Buffer, m_Params, m_ParamSpace, m_Params, 0, CalcCapacity(c, maxDelta));
         }
     }
 
     void FunctionData::PrepareParams()
     {
-        if (nullptr == m_Params && TRUE == HaveParamOrStatement()) {
-            m_Params = (SyntaxComponentPtr*)(m_Buffer.NewPtrArray(INIT_FUNCTION_PARAM));
-            if (m_Params) {
-                m_ParamSpace = INIT_FUNCTION_PARAM;
-            }
-        }
-        else if (HaveParamOrStatement() && m_ParamNum >= m_ParamSpace) {
-            int delta = m_ParamSpace;
-            if (HaveStatement()) {
-                if (delta > MAX_DELTA_FUNCTION_STATEMENT)
-                    delta = MAX_DELTA_FUNCTION_STATEMENT;
-            }
-            else {
-                if (delta > MAX_DELTA_FUNCTION_PARAM)
-                    delta = MAX_DELTA_FUNCTION_PARAM;
-            }
-            int newSpace = m_ParamSpace + delta;
-            if (newSpace <= m_MaxParamNum) {
-                SyntaxComponentPtr* pNew = (SyntaxComponentPtr*)(m_Buffer.NewPtrArray(newSpace));
-                if (pNew && m_Params) {
-                    memcpy(pNew, m_Params, m_ParamNum * sizeof(SyntaxComponentPtr));
-                    memset(pNew + m_ParamNum, 0, delta * sizeof(SyntaxComponentPtr));
-                    m_Buffer.DeletePtrArray((void**)m_Params, m_ParamSpace);
-                    m_Params = pNew;
-                    m_ParamSpace = newSpace;
-                }
-            }
-        }
+        if (!HaveParamOrStatement())
+            return;
+        const int maxDelta = HaveStatement() ? MAX_DELTA_FUNCTION_STATEMENT : MAX_DELTA_FUNCTION_PARAM;
+        PreparePtrArray(m_Buffer, m_Params, m_ParamNum, m_ParamSpace, INIT_FUNCTION_PARAM, maxDelta, m_MaxParamNum);
     }
 
     void FunctionData::ReleaseParams()
     {
-        if (nullptr != m_Params) {
-            m_Buffer.DeletePtrArray((void**)m_Params, m_ParamSpace);
-            m_Params = nullptr;
-        }
+        ReleasePtrArray(m_Buffer, m_Params, m_ParamSpace);
     }
 
     void FunctionData::PrepareComments()
     {
-        auto p = m_pCommentsInfo;
-        if (0 == p)
-            return;
-        if (p->m_CommentNum >= p->m_CommentSpace) {
-            int newSpace = p->m_CommentSpace + DELTA_COMMENT;
-            const char** pNew = (const char**)(m_Buffer.NewPtrArray(newSpace));
-            if (pNew) {
-                memcpy(pNew, p->m_Comments, p->m_CommentNum * sizeof(const char*));
-                memset(pNew + p->m_CommentNum, 0, DELTA_COMMENT * sizeof(const char*));
-                m_Buffer.DeletePtrArray((void**)p->m_Comments, p->m_CommentSpace);
-                p->m_Comments = pNew;
-                p->m_CommentSpace = newSpace;
-            }
+        auto* comments = m_pCommentsInfo;
+        if (comments && comments->m_CommentNum >= comments->m_CommentSpace) {
+            ReplacePtrArray(m_Buffer, comments->m_Comments, comments->m_CommentSpace,
+                comments->m_Comments, comments->m_CommentNum, comments->m_CommentSpace + DELTA_COMMENT);
         }
     }
 
     void FunctionData::ReleaseComments()
     {
-        auto p = m_pCommentsInfo;
-        if (0 == p)
-            return;
-        if (nullptr != p->m_Comments) {
-            m_Buffer.DeletePtrArray((void**)p->m_Comments, p->m_CommentSpace);
-            p->m_Comments = nullptr;
-        }
+        if (m_pCommentsInfo)
+            ReleasePtrArray(m_Buffer, m_pCommentsInfo->m_Comments, m_pCommentsInfo->m_CommentSpace);
     }
 
     StatementData::StatementData(IDslStringAndObjectBuffer& buffer) :ISyntaxComponent(ISyntaxComponent::TYPE_STATEMENT),
@@ -358,47 +336,21 @@ namespace DslParser
 
     void StatementData::InitFunctionsCapacity(int c)
     {
-        if (nullptr == m_ValueOrFunctions) {
-            c = CalcCapacity(c, INIT_STATEMENT_FUNCTION, MAX_DELTA_STATEMENT_FUNCTION);
-            m_ValueOrFunctions = (ValueOrFunctionData**)(m_Buffer.NewPtrArray(c));
-            if (m_ValueOrFunctions) {
-                m_ValueOrFunctionSpace = c;
-            }
+        if (!m_ValueOrFunctions) {
+            ReplacePtrArray(m_Buffer, m_ValueOrFunctions, m_ValueOrFunctionSpace, m_ValueOrFunctions, 0,
+                CalcCapacity(c, MAX_DELTA_STATEMENT_FUNCTION));
         }
     }
 
     void StatementData::PrepareFunctions()
     {
-        if (nullptr == m_ValueOrFunctions) {
-            m_ValueOrFunctions = (ValueOrFunctionData**)(m_Buffer.NewPtrArray(INIT_STATEMENT_FUNCTION));
-            if (m_ValueOrFunctions) {
-                m_ValueOrFunctionSpace = INIT_STATEMENT_FUNCTION;
-            }
-        }
-        else if (m_ValueOrFunctionNum >= m_ValueOrFunctionSpace) {
-            int delta = m_ValueOrFunctionSpace;
-            if (delta > MAX_DELTA_STATEMENT_FUNCTION)
-                delta = MAX_DELTA_STATEMENT_FUNCTION;
-            int newSpace = m_ValueOrFunctionSpace + delta;
-            if (newSpace <= m_MaxValueOrFunctionNum) {
-                ValueOrFunctionData** pNew = (ValueOrFunctionData**)(m_Buffer.NewPtrArray(newSpace));
-                if (pNew) {
-                    memcpy(pNew, m_ValueOrFunctions, m_ValueOrFunctionNum * sizeof(ValueOrFunctionData*));
-                    memset(pNew + m_ValueOrFunctionNum, 0, delta * sizeof(ValueOrFunctionData*));
-                    m_Buffer.DeletePtrArray((void**)m_ValueOrFunctions, m_ValueOrFunctionSpace);
-                    m_ValueOrFunctions = pNew;
-                    m_ValueOrFunctionSpace = newSpace;
-                }
-            }
-        }
+        PreparePtrArray(m_Buffer, m_ValueOrFunctions, m_ValueOrFunctionNum, m_ValueOrFunctionSpace,
+            INIT_STATEMENT_FUNCTION, MAX_DELTA_STATEMENT_FUNCTION, m_MaxValueOrFunctionNum);
     }
 
     void StatementData::ReleaseFunctions()
     {
-        if (nullptr != m_ValueOrFunctions) {
-            m_Buffer.DeletePtrArray((void**)m_ValueOrFunctions, m_ValueOrFunctionSpace);
-            m_ValueOrFunctions = nullptr;
-        }
+        ReleasePtrArray(m_Buffer, m_ValueOrFunctions, m_ValueOrFunctionSpace);
     }
 
     bool DslFile::Mac2Unix(char* buf, int len)
@@ -474,35 +426,12 @@ namespace DslParser
 
     void DslFile::PrepareDslInfos()
     {
-        if (nullptr == m_DslInfos) {
-            m_DslInfos = (ISyntaxComponent**)(m_Buffer.NewPtrArray(INIT_DSL_INFO));
-            if (m_DslInfos) {
-                m_DslInfoSpace = INIT_DSL_INFO;
-            }
-        }
-        else if (m_DslInfoNum >= m_DslInfoSpace) {
-            int delta = m_DslInfoSpace;
-            if (delta > MAX_DELTA_DSL_INFO)
-                delta = MAX_DELTA_DSL_INFO;
-            int newSpace = m_DslInfoSpace + delta;
-            if (newSpace <= m_MaxDslInfoNum) {
-                ISyntaxComponent** pNew = (ISyntaxComponent**)(m_Buffer.NewPtrArray(newSpace));
-                if (pNew) {
-                    memcpy(pNew, m_DslInfos, m_DslInfoNum * sizeof(ISyntaxComponent*));
-                    memset(pNew + m_DslInfoNum, 0, delta * sizeof(ISyntaxComponent*));
-                    m_Buffer.DeletePtrArray((void**)m_DslInfos, m_DslInfoSpace);
-                    m_DslInfos = pNew;
-                    m_DslInfoSpace = newSpace;
-                }
-            }
-        }
+        PreparePtrArray(m_Buffer, m_DslInfos, m_DslInfoNum, m_DslInfoSpace,
+            INIT_DSL_INFO, MAX_DELTA_DSL_INFO, m_MaxDslInfoNum);
     }
     void DslFile::ReleaseDslInfos()
     {
-        if (nullptr != m_DslInfos) {
-            m_Buffer.DeletePtrArray((void**)m_DslInfos, m_DslInfoSpace);
-            m_DslInfos = nullptr;
-        }
+        ReleasePtrArray(m_Buffer, m_DslInfos, m_DslInfoSpace);
     }
 
     void DslFile::LoadBinaryCode(const char* buffer, int bufferSize, std::vector<const char*>& reuseKeyBuffer, std::vector<const char*>& reuseIdBuffer)

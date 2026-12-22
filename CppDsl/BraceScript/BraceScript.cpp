@@ -455,7 +455,7 @@ namespace Brace
             return false;
         }
     }
-    void SimpleBraceApiBase::Execute(BraceRuntime& runtime, VariableInfo& gvars, VariableInfo& lvars, const std::vector<OperandRuntimeInfo>& argInfos, const OperandRuntimeInfo& resultInfo)const
+    void SimpleBraceApiBase::Execute([[maybe_unused]] BraceRuntime& runtime, VariableInfo& gvars, VariableInfo& lvars, const std::vector<OperandRuntimeInfo>& argInfos, const OperandRuntimeInfo& resultInfo)const
     {
         Execute(gvars, lvars, argInfos, resultInfo);
     }
@@ -901,7 +901,7 @@ namespace Brace
             return false;
         }
     private:
-        int Execute(Brace::BraceRuntime& runtime, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars)const
+        int Execute([[maybe_unused]] Brace::BraceRuntime& runtime, [[maybe_unused]] Brace::VariableInfo& gvars, [[maybe_unused]] Brace::VariableInfo& lvars)const
         {
             return BRACE_FLOW_CONTROL_BREAK;
         }
@@ -920,7 +920,7 @@ namespace Brace
             return false;
         }
     private:
-        int Execute(Brace::BraceRuntime& runtime, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars)const
+        int Execute([[maybe_unused]] Brace::BraceRuntime& runtime, [[maybe_unused]] Brace::VariableInfo& gvars, [[maybe_unused]] Brace::VariableInfo& lvars)const
         {
             return BRACE_FLOW_CONTROL_CONTINUE;
         }
